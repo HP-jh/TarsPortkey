@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -144,5 +145,76 @@ func TestInvokeRaw_NoRetry_4xx(t *testing.T) {
 	}
 	if count.Load() != 1 {
 		t.Fatalf("expected 1 attempt for 4xx, got %d", count.Load())
+	}
+}
+
+func TestInvokeRaw_NoRetry_POST_5xx(t *testing.T) {
+	var count atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "busy"})
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "key", 5)
+	_, err := c.InvokeRaw(context.Background(), "POST", "/v1/chat/completions", map[string]interface{}{"model": "m"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if count.Load() != 1 {
+		t.Fatalf("POST 不能重试，期望 1 次尝试，实际 %d", count.Load())
+	}
+}
+
+func TestInvokeRaw_TransientPOSTFailureIsNotSwallowed(t *testing.T) {
+	var count atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if count.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "key", 5)
+	_, err := c.InvokeRaw(context.Background(), "POST", "/v1/embeddings", map[string]interface{}{"model": "m"})
+	if err == nil {
+		t.Fatal("POST 首次 503 应把错误交回调用方，不能靠重试掩掉")
+	}
+	if count.Load() != 1 {
+		t.Fatalf("期望 1 次尝试，实际 %d", count.Load())
+	}
+}
+
+func TestInvokeRaw_429NotRetried(t *testing.T) {
+	var count atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "key", 5)
+	_, err := c.InvokeRaw(context.Background(), "GET", "/v1/models", nil)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if count.Load() != 1 {
+		t.Fatalf("429 不应重试，实际 %d", count.Load())
+	}
+}
+
+func TestInvokeRaw_ErrorBodyIsCapped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write(bytes.Repeat([]byte("x"), maxErrorBodyBytes*4))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "key", 5)
+	_, err := c.InvokeRaw(context.Background(), "POST", "/v1/feedback", map[string]interface{}{"trace_id": "t"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if len(err.Error()) > maxErrorBodyBytes+len("HTTP 500: ") {
+		t.Fatalf("错误体未截断，长度 %d", len(err.Error()))
 	}
 }

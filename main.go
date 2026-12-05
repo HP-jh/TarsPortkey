@@ -16,7 +16,7 @@ import (
 	"github.com/HP-jh/TarsPortkey/pkg/upstream"
 )
 
-var Version = "1.1.0"
+var Version = "1.1.1"
 
 const RepoName = "TarsPortkey"
 

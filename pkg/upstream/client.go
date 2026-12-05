@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"time"
 )
+
+const maxErrorBodyBytes = 8 << 10
 
 type Client struct {
 	endpoint string
@@ -71,7 +74,7 @@ func (c *Client) InvokeRaw(ctx context.Context, method, path string, body interf
 			return res, nil
 		}
 		lastErr = err
-		if !isRetryable(err) {
+		if !isRetryable(method, err) {
 			break
 		}
 	}
@@ -100,8 +103,8 @@ func (c *Client) invokeOnce(ctx context.Context, method, path string, body inter
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		return nil, &statusError{Code: resp.StatusCode, Body: strings.TrimSpace(string(b))}
 	}
 	var result map[string]interface{}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
@@ -110,19 +113,35 @@ func (c *Client) invokeOnce(ctx context.Context, method, path string, body inter
 	return result, nil
 }
 
-func isRetryable(err error) bool {
-	if err == nil {
+type statusError struct {
+	Code int
+	Body string
+}
+
+func (e *statusError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("HTTP %d", e.Code)
+	}
+	return fmt.Sprintf("HTTP %d: %s", e.Code, e.Body)
+}
+
+func idempotent(method string) bool {
+	switch strings.ToUpper(method) {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete:
+		return true
+	default:
 		return false
 	}
-	s := err.Error()
-	if strings.Contains(s, "HTTP 5") {
-		return true
+}
+
+func isRetryable(method string, err error) bool {
+	if err == nil || !idempotent(method) {
+		return false
 	}
-	if _, ok := err.(net.Error); ok {
-		return true
+	var se *statusError
+	if errors.As(err, &se) {
+		return se.Code >= 500
 	}
-	if strings.Contains(s, "connection refused") || strings.Contains(s, "no such host") || strings.Contains(s, "timeout") || strings.Contains(s, "temporary failure") {
-		return true
-	}
-	return false
+	var ne net.Error
+	return errors.As(err, &ne)
 }
